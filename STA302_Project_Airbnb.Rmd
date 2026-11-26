@@ -1,0 +1,233 @@
+---
+title: "Toronto Airbnb advertised nightly prices and host portfolio size"
+output: html_document
+---
+
+## 1. Refit the Part 1 preliminary model
+
+The response is advertised nightly price in Canadian dollars. The preliminary multiple linear regression estimates the adjusted price difference between multi-listing and single-listing hosts separately for non-Superhosts and Superhosts.
+
+### Analysis data
+
+Re-fitting the preliminary model. The recorded host listing count defines single-listing hosts (one listing) and multi-listing hosts (two or more). Five geographical regions are predefined.
+
+```{r load-data}
+airbnb_clean <- read.csv(
+  "airbnb_clean.csv",
+  colClasses = c(listing_id = "character", host_id = "character"),
+  stringsAsFactors = FALSE
+)
+
+airbnb_clean$multi_listing <- factor(airbnb_clean$multi_listing, levels = c("No", "Yes"))
+airbnb_clean$superhost <- factor(airbnb_clean$superhost, levels = c("No", "Yes"))
+airbnb_clean$region <- factor(
+  airbnb_clean$region,
+  levels = c("Toronto-East York", "Etobicoke", "York", "North York", "Scarborough")
+)
+airbnb_clean$room_type <- relevel(factor(airbnb_clean$room_type), ref = "Entire home/apt")
+
+stopifnot(!anyNA(airbnb_clean$listing_id), !anyDuplicated(airbnb_clean$listing_id),
+          all(is.finite(airbnb_clean$price) & airbnb_clean$price > 0))
+```
+
+### Preliminary model and output
+
+Minimum nights and review count enter in their original units. The interaction allows the multi-listing versus single-listing difference to vary by Superhost status. The model uses ordinary least squares and all cleaned listings. The output includes the sample size, coefficient estimates, standard errors, individual tests, overall F-test, adjusted R-squared and conventional 95% coefficient intervals.
+
+```{r preliminary-model}
+preliminary_model <- lm(
+  price ~ bedrooms + beds + review_rating +
+    guest_capacity + number_of_reviews + minimum_nights +
+    region + room_type + multi_listing * superhost,
+  data = airbnb_clean,
+  na.action = na.fail
+)
+
+nobs(preliminary_model)
+summary(preliminary_model)
+confint(preliminary_model, level = 0.95)
+```
+
+For non-Superhosts, the adjusted multi-minus-single difference in mean nightly price is the coefficient of `multi_listingYes`. For Superhosts, add the interaction coefficient. Adjusted nightly price difference (CAD) relative to a single-listing non-Superhost:
+
+```{r preliminary-host-estimates}
+b <- coef(preliminary_model)
+m <- unname(b["multi_listingYes"])
+s <- unname(b["superhostYes"])
+i <- unname(b["multi_listingYes:superhostYes"])
+
+data.frame(
+  "Non-Superhost" = round(c(0, m), 2),
+  "Superhost"     = round(c(s, m + s + i), 2),
+  row.names       = c("Single-listing", "Multi-listing"),
+  check.names     = FALSE
+)
+```
+
+## 2. Choose transformations
+
+We use the same 13,548 complete listings as Step 1 throughout. First, we change only the response and examine the residuals. Then, with the response scale fixed, we compare forms of two numerical predictors. These are in-sample model-building comparisons.
+
+### 2.1 Which response scale gives a more suitable error distribution?
+
+The preliminary model gives `r sum(fitted(preliminary_model) < 0)` negative fitted nightly prices. We use the Module 4 Box–Cox profile for strictly positive prices to identify a candidate power. We also compare common powers graphically. In each model, a randomly scattered residual band of roughly constant width supports the mean and variance assumptions. A straight normal Q–Q plot supports approximate error normality.
+
+```{r box-cox-profile, fig.width=7, fig.height=4}
+# Supply the response and QR decomposition directly to the course's Box–Cox procedure.
+profile_model <- update(preliminary_model, y = TRUE, qr = TRUE)
+bc <- MASS::boxcox(profile_model, lambda = seq(-1, 1, by = .002),
+                   plotit = FALSE, interp = FALSE)
+relative_ll <- bc$y - max(bc$y)
+cutoff <- -qchisq(.95, df = 1) / 2
+best_lambda <- bc$x[which.max(relative_ll)]
+supported <- range(bc$x[relative_ll >= cutoff])
+data.frame(Best_grid_power = best_lambda, Lower_95 = supported[1], Upper_95 = supported[2])
+
+plot(bc$x, relative_ll, type = "l", xlim = c(-.14, .05), ylim = c(-35, 0),
+     xlab = expression(lambda), ylab = "Relative profile log-likelihood",
+     main = "Box–Cox profile near its maximum")
+abline(h = cutoff, lty = 2)
+abline(v = c(best_lambda, 0), lty = c(1, 3), col = c("firebrick", "grey40"))
+legend("bottomleft", c("Profile maximum", "Log transformation", "95% cutoff"),
+       col = c("firebrick", "grey40", "black"), lty = c(1, 3, 2), bty = "n")
+```
+
+The profile peaks near −0.052, which motivates trying the rounded power −0.05. The log transformation ($\lambda=0$) lies outside the approximate profile interval. We include it because the log model gives a directly interpretable host price ratio. The square root and inverse square root show what weaker and stronger compression of expensive listings does to the errors.
+
+```{r response-transformations}
+sqrt_model <- update(preliminary_model, sqrt(price) ~ .)
+log_price_model <- update(preliminary_model, log(price) ~ .)
+# Increasing Box–Cox form (price^lambda - 1) / lambda, evaluated stably.
+mild_power_model <- update(preliminary_model, I(expm1(-.05 * log(price)) / (-.05)) ~ .)
+inverse_root_model <- update(preliminary_model, I(-1 / sqrt(price)) ~ .)
+
+response_models <- list("Original price" = preliminary_model,
+                        "Square-root price" = sqrt_model,
+                        "Log price" = log_price_model,
+                        "Box–Cox power -0.05" = mild_power_model,
+                        "Negative inverse square root" = inverse_root_model)
+stopifnot(all(vapply(response_models, nobs, numeric(1)) == nrow(airbnb_clean)))
+```
+
+```{r diagnostic-pairs}
+# Use all observations. Mark the mean residual within each fitted-value decile.
+fitted_decile <- function(fit) {
+  f <- fitted(fit)
+  cut(f, breaks = unique(quantile(f, seq(0, 1, .1))), include.lowest = TRUE)
+}
+
+draw_diagnostics <- function(fit, label, fitted_label) {
+  f <- fitted(fit)
+  z <- rstandard(fit)
+  decile <- fitted_decile(fit)
+  plot(f, z, pch = 16, cex = .4, col = adjustcolor("#18536D", .18),
+       xlab = fitted_label, ylab = "Standardized residual", main = label)
+  abline(h = 0, lty = 2)
+  lines(tapply(f, decile, mean), tapply(z, decile, mean),
+        type = "b", pch = 16, cex = .65, col = "#A44724", lwd = 2)
+  qqnorm(z, pch = 16, cex = .45, col = adjustcolor("#18536D", .55),
+         xlab = "Theoretical normal quantile", ylab = "Standardized residual",
+         main = paste("Normal Q–Q:", label))
+  qqline(z, col = "#A44724", lwd = 2)
+}
+```
+
+```{r compare-response-plots, fig.width=9, fig.height=3.3, fig.show='asis'}
+# Each pair has a residual-versus-fitted plot and a Q–Q plot. Axis limits
+# adapt to each fit so that every residual, including the most extreme, is visible.
+fitted_labels <- c("Fitted nightly price (CAD)", "Fitted square-root price",
+                   "Fitted log price", "Fitted Box–Cox response",
+                   "Fitted negative inverse square-root price")
+for (i in seq_along(response_models)) {
+  par(mfrow = c(1, 2), mar = c(4, 4, 2.4, .7))
+  draw_diagnostics(response_models[[i]], names(response_models)[i], fitted_labels[i])
+}
+```
+
+```{r response-diagnostics-table}
+residual_summary <- function(fit) {
+  z <- rstandard(fit)
+  centered <- z - mean(z)
+  group_sd <- tapply(z, fitted_decile(fit), sd)
+  c(Skewness = mean(centered^3) / mean(centered^2)^1.5,
+    Lower_0.1_percent = unname(quantile(z, .001)),
+    Upper_99.9_percent = unname(quantile(z, .999)),
+    Residual_SD_ratio = max(group_sd) / min(group_sd))
+}
+knitr::kable(t(vapply(response_models, residual_summary, numeric(4))), digits = 2,
+             caption = "Standardized residuals. Normal reference quantiles are approximately -3.09 and +3.09. The SD ratio compares the widest and narrowest fitted-value deciles.")
+```
+
+**Response decision.** Carry forward log price. Its residual SD ratio falls from 6.13 on the original scale to 1.78. The −0.05 power gives a slightly straighter upper tail but a larger SD ratio of 1.90. The inverse square root reduces skewness further, while the SD ratio increases to 3.45. Log price balances error spread with interpretation: a host-group contrast $d$ in mean log price corresponds to a $100(e^d-1)$% difference in geometric mean advertised price. The remaining upward bend at the right of the Q–Q plot indicates a heavy upper tail.
+
+### 2.2 Does transforming a predictor improve the conditional mean?
+
+Minimum stays cluster at one and 28 nights, and review counts have a long right tail. A log predictor allows a change from one to two units to have a different fitted price association than a change from 100 to 101 units. We try each transformation separately and then together. We compare adjusted $R^2$ and BIC here because every candidate uses the same log-price response and the same listings.
+
+```{r predictor-transformations}
+stopifnot(all(airbnb_clean$minimum_nights > 0), all(airbnb_clean$number_of_reviews >= 0))
+log_stay_model <- update(log_price_model, . ~ . - minimum_nights + log(minimum_nights))
+log_reviews_model <- update(log_price_model, . ~ . - number_of_reviews + log1p(number_of_reviews))
+both_logs_model <- update(log_stay_model, . ~ . - number_of_reviews + log1p(number_of_reviews))
+
+predictor_models <- list("Original predictor scales" = log_price_model,
+                         "Log minimum stay" = log_stay_model,
+                         "Log(1 + reviews)" = log_reviews_model,
+                         "Both transformations" = both_logs_model)
+comparison <- data.frame(
+  Predictor_form = names(predictor_models),
+  Listings = vapply(predictor_models, nobs, numeric(1)),
+  Adjusted_R2 = vapply(predictor_models, function(m) summary(m)$adj.r.squared, numeric(1)),
+  BIC = vapply(predictor_models, BIC, numeric(1)),
+  Residual_SD_ratio = vapply(predictor_models,
+                             function(m) unname(residual_summary(m)["Residual_SD_ratio"]),
+                             numeric(1)),
+  row.names = NULL
+)
+comparison$BIC_above_lowest <- comparison$BIC - min(comparison$BIC)
+knitr::kable(comparison, digits = c(0, 0, 5, 2, 3, 2),
+             caption = "Predictor comparisons on the common log-price scale. Lower BIC and higher adjusted R-squared indicate better fit.")
+```
+
+```{r predictor-patterns, fig.width=9, fig.height=4}
+# Mean residuals on a common log-price scale. Show well-represented stay
+# lengths to keep sparse values from obscuring the trend; all rows enter the fits.
+stay_counts <- table(airbnb_clean$minimum_nights)
+stays <- sort(as.numeric(names(stay_counts[stay_counts >= 20])))
+stay_means <- function(m) {
+  as.numeric(tapply(resid(m), airbnb_clean$minimum_nights, mean)[as.character(stays)])
+}
+reviews <- airbnb_clean$number_of_reviews
+review_bin <- cut(reviews, unique(quantile(reviews, seq(0, 1, .1))), include.lowest = TRUE)
+review_x <- as.numeric(tapply(reviews, review_bin, mean))
+review_means <- function(m) as.numeric(tapply(resid(m), review_bin, mean))
+
+pattern_plot <- function(x, before, after, x_label, labels) {
+  plot(x, before, type = "b", log = "x", pch = 1, col = "#A44724",
+       ylim = range(0, before, after), xlab = x_label, ylab = "Mean log-price residual")
+  lines(x, after, type = "b", pch = 16, col = "#18536D")
+  abline(h = 0, lty = 2)
+  legend("topleft", labels, pch = c(1, 16), lty = 1,
+         col = c("#A44724", "#18536D"), bty = "n", cex = .75)
+}
+par(mfrow = c(1, 2), mar = c(4.3, 4.3, 1, .6))
+pattern_plot(stays, stay_means(log_price_model), stay_means(log_stay_model),
+             "Minimum nights (log axis)", c("Linear stay", "Log stay"))
+pattern_plot(1 + review_x, review_means(log_stay_model), review_means(both_logs_model),
+             "1 + mean reviews per group (log axis)", c("Linear reviews", "Log(1 + reviews)"))
+```
+
+**Predictor decision.** Use log minimum stay and keep review count in its original units. Logging stay raises adjusted $R^2$ from 0.65035 to 0.74582 and substantially reduces the residual spread across fitted-price groups. Logging reviews as well gives the lowest BIC, improving it by 5.11, but adjusted $R^2$ increases by only 0.00010 and residual spread is nearly identical. We retain review count in reviews per listing for a simpler coefficient interpretation. The remaining pattern around common stay lengths is visible in the left panel.
+
+### Model carried forward
+
+```{r selected-transformation, fig.width=9, fig.height=3.5}
+transformed_model <- log_stay_model
+formula(transformed_model)
+summary(transformed_model)
+par(mfrow = c(1, 2), mar = c(4, 4, 2.4, .7))
+draw_diagnostics(transformed_model, "Log price and log minimum stay", "Fitted log price")
+```
+
+Compared with the preliminary model, this specification gives a more even residual band. The SD ratio is 1.31, and the upper 99.9th percentile of standardized residuals is about 6.11, versus 3.09 under a standard normal reference. The transformed fit improves the variance pattern while leaving unusually large positive residuals for subsequent investigation.
+
