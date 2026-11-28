@@ -1,0 +1,567 @@
+---
+title: "Do Toronto Airbnb listings with multi-listing hosts advertise different prices?"
+subtitle: "Regression analysis and evidence for the research poster"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+    fig_caption: true
+params:
+  clean_file: "airbnb_clean.csv"
+  raw_file: "listings.csv"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, fig.align = "center", fig.width = 8,
+                      fig.height = 4.8, dpi = 120, error = FALSE)
+options(digits = 4, knitr.kable.NA = "", contrasts = c("contr.treatment", "contr.poly"))
+RNGkind("Mersenne-Twister")
+tab <- function(x, ...) knitr::kable(x, row.names = FALSE, ...)
+fmt <- function(x, digits = 1) formatC(x, format = "f", digits = digits)
+integer_label <- function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
+ink <- "#174C68"
+accent <- "#A44D27"
+```
+
+Place this file beside `airbnb_clean.csv` and knit to HTML in RStudio. Required packages are **rmarkdown**, **knitr** and **MASS**. To reproduce the original exclusion counts, set `raw_file` to the September 16 detailed `listings.csv` or `listings.csv.gz`. All modeling sections run with the cleaned file alone. Code folds can be opened to see each calculation.
+
+# Research question and data collection
+
+Among Toronto Airbnb listings with comparable accommodations, how do advertised nightly prices differ between multi-listing and single-listing hosts? Does that difference vary by Superhost designation? A listing is the unit of analysis. Multiple regression lets us compare host groups at the same room type, location, stay requirement and other measured attributes. Gibbs et al. motivate these accommodation controls. Arvanitidis et al. motivate estimating the host contrast separately by reputation.
+
+Inside Airbnb collected publicly displayed listing information for Toronto on September 16, 2026. The outcome is the advertised nightly price in CAD. The recorded host listing count defines a single-listing host as having one listing and a multi-listing host as having at least two. This definition uses the source field even when only one of that host's listings appears in our cleaned Toronto sample. The documented collection date and definitions support reproducibility. The scrape captures public listings visible at one point in time, and bookings, discounts and realized revenues are unobserved.
+
+## Verify the analysis sample
+
+Read identifiers as character strings to preserve large IDs. Keep the Part 1 reference groups and its mapping from 140 neighbourhoods to five regions. We verify each neighbourhood maps to a single region in the supplied file.
+
+```{r analysis-sample}
+d <- read.csv(params$clean_file, stringsAsFactors = FALSE,
+              colClasses = c(listing_id = "character", host_id = "character"))
+num <- c("price", "bedrooms", "beds", "review_rating", "guest_capacity",
+         "host_listings", "number_of_reviews", "minimum_nights")
+groups <- c("superhost", "room_type", "region", "neighbourhood", "multi_listing")
+fields <- c("listing_id", "host_id", num, groups)
+stopifnot(all(fields %in% names(d)), !anyNA(d[fields]),
+          all(nzchar(d$host_id)), all(nzchar(d$listing_id)),
+          !anyDuplicated(d$listing_id), all(is.finite(as.matrix(d[num]))),
+          all(d$price > 0), all(d$host_listings >= 1), all(d$minimum_nights >= 1),
+          all(d$number_of_reviews >= 0),
+          all(d$multi_listing == ifelse(d$host_listings >= 2, "Yes", "No")))
+d$multi_listing <- factor(d$multi_listing, c("No", "Yes"))
+d$superhost <- factor(d$superhost, c("No", "Yes"))
+d$room_type <- relevel(factor(d$room_type), "Entire home/apt")
+d$region <- factor(d$region, c("Toronto-East York", "Etobicoke", "York",
+                                "North York", "Scarborough"))
+d$neighbourhood <- factor(d$neighbourhood)
+stopifnot(!anyNA(d[groups]),
+          nrow(unique(d[c("neighbourhood", "region")])) == nlevels(d$neighbourhood))
+host_n <- table(d$host_id)
+```
+
+There are **`r integer_label(nrow(d))` listings from `r integer_label(length(host_n))` hosts**. Of those hosts, `r integer_label(sum(host_n > 1))` appear more than once, with up to `r max(host_n)` listings each. Shared pricing practices could correlate errors within host. The project reports aggregate results and uses IDs only to verify records, group listings and assess dependence.
+
+## Reconstruct exclusions when the original snapshot is available
+
+This audit reproduces the order of Part 1's price and complete-case filters. It checks the retained listing IDs against the supplied analysis file, identifies missing fields among positive-price listings, and checks whether requiring a rating changes coverage of low-review listings. Counts of missing fields can overlap.
+
+```{r cleaning-audit}
+flow <- data.frame(Stage = c("Scraped listings", "Finite positive price",
+                              "Complete cases in the analysis"),
+                   Listings = c(NA_integer_, NA_integer_, nrow(d)))
+if (nzchar(params$raw_file)) {
+  raw <- read.csv(params$raw_file, colClasses = "character",
+                  na.strings = c("", "NA", "N/A"), check.names = FALSE)
+  raw_fields <- c("bedrooms", "beds", "review_scores_rating", "accommodates",
+                  "host_listings_count", "number_of_reviews", "minimum_nights",
+                  "host_is_superhost", "room_type", "neighbourhood_cleansed")
+  stopifnot(all(c("id", "price", raw_fields) %in% names(raw)),
+            !anyNA(raw$id), !anyDuplicated(raw$id))
+  price_raw <- as.numeric(gsub("[$,]", "", raw$price))
+  priced <- is.finite(price_raw) & price_raw > 0
+  raw$host_is_superhost <- factor(raw$host_is_superhost, levels = c("f", "t"))
+  keep <- priced & complete.cases(raw[raw_fields])
+  stopifnot(setequal(raw$id[keep], d$listing_id))
+  flow$Listings <- c(nrow(raw), sum(priced), sum(keep))
+  missing_n <- colSums(is.na(raw[priced, raw_fields, drop = FALSE]))
+  missing_tbl <- data.frame(Field = names(missing_n), Missing = unname(missing_n),
+                            Percent = round(100 * missing_n / sum(priced), 1))
+  reviews <- as.numeric(raw$number_of_reviews[priced])
+  review_group <- cut(reviews, breaks = c(-Inf, 0, 5, Inf),
+                      labels = c("0 reviews", "1–5 reviews", "6+ reviews"))
+  missing_rating <- is.na(raw$review_scores_rating[priced])
+  rating_audit <- do.call(rbind, lapply(split(missing_rating, review_group),
+    function(x) c(Listings = length(x), Missing_rating = sum(x),
+                  Percent_missing = if (length(x)) 100 * mean(x) else NA_real_)))
+}
+flow$Excluded_at_stage <- c(NA_integer_, -diff(flow$Listings))
+tab(flow, caption = "Sample construction. Blank entries require the original snapshot.")
+```
+
+```{r missing-audit, results='asis'}
+if (nzchar(params$raw_file)) {
+  print(tab(missing_tbl[order(-missing_tbl$Missing), ],
+            caption = "Missing values among listings with an observed positive price."))
+  cat("\n\n")
+  print(knitr::kable(rating_audit, digits = 1,
+                     caption = "Coverage of review ratings by number of reviews."))
+} else {
+  cat("The supplied CSV begins after exclusions. Original and intermediate counts",
+      "and the pattern of missing review ratings are unavailable from this file.")
+}
+```
+
+## Table 1 for the poster. Why adjust the host comparison?
+
+```{r poster-table-1}
+group_summary <- function(x) {
+  c("Listings" = integer_label(nrow(x)),
+    "Median advertised price (CAD)" = fmt(median(x$price), 2),
+    "Entire home or apartment (%)" = fmt(100 * mean(x$room_type == "Entire home/apt")),
+    "Median minimum stay (nights)" = fmt(median(x$minimum_nights), 0))
+}
+single <- group_summary(d[d$multi_listing == "No", ])
+multi <- group_summary(d[d$multi_listing == "Yes", ])
+tab(data.frame(Measure = names(single), "Single-listing host" = unname(single),
+               "Multi-listing host" = unname(multi), check.names = FALSE),
+    caption = "Table 1. Unadjusted listing characteristics by recorded host portfolio.")
+```
+
+The lower median price in the multi-listing group accompanies a smaller share of entire homes and a much longer median minimum stay. Differences in what is offered could explain part of the unadjusted price gap. Table 1 uses medians because expensive listings pull the overall mean (`r fmt(mean(d$price), 2)` CAD) above the median (`r fmt(median(d$price), 2)` CAD).
+
+```{r coverage}
+knitr::kable(with(d, table(multi_listing, superhost)),
+             caption = "Listings available for each host-status comparison.")
+knitr::kable(as.data.frame(table(d$room_type)), col.names = c("Room type", "Listings"),
+             caption = "Sparse room types may produce unusual predictor combinations.")
+```
+
+# Model development
+
+## Reserve a host-level validation sample
+
+Assign each distinct host to development with probability 0.8 and put the other hosts in validation. All listings from a given host travel together. Part 1 already described this snapshot, so the split measures **internal** predictive performance. We use development listings for the model decisions below, score the held-out listings once, then refit the fixed formula to the full sample for the listing-level association. The supplied slides discuss leave-one-out ideas in Module 8 and introduce validation as the topic of Module 10. The host-level split is our design choice for repeated listings.
+
+```{r split}
+set.seed(302)
+host_ids <- sort(unique(d$host_id), method = "radix")
+train_ids <- host_ids[runif(length(host_ids)) < 0.8]
+train <- d[d$host_id %in% train_ids, ]
+test <- d[!d$host_id %in% train_ids, ]
+stopifnot(!length(intersect(train$host_id, test$host_id)))
+tab(data.frame(Sample = c("Development", "Validation"),
+               Hosts = c(length(unique(train$host_id)), length(unique(test$host_id))),
+               Listings = c(nrow(train), nrow(test))))
+```
+
+## Establish the Part 1 benchmark · Modules 2, 3 and 5
+
+The interaction allows the adjusted host contrast to differ by Superhost status. With coefficient vector $b$, the non-Superhost contrast is $b_M$ and the Superhost contrast is $b_M+b_{MS}$. The interaction $b_{MS}$ compares those two contrasts. We reuse the proposal's contrast-matrix calculation so the second interval includes the covariance between both coefficients.
+
+```{r baseline-and-contrasts}
+raw_formula <- price ~ multi_listing * superhost + bedrooms + beds + guest_capacity +
+  review_rating + number_of_reviews + minimum_nights + region + room_type
+baseline <- lm(raw_formula, data = train, na.action = na.fail, y = TRUE, qr = TRUE)
+
+host_contrasts <- function(model, exposure = "multi_listingYes") {
+  b <- coef(model)
+  term <- intersect(c(paste0(exposure, ":superhostYes"),
+                      paste0("superhostYes:", exposure)), names(b))
+  stopifnot(!anyNA(b), exposure %in% names(b), length(term) == 1L)
+  L <- matrix(0, 3, length(b), dimnames = list(NULL, names(b)))
+  L[1:2, exposure] <- 1
+  L[2:3, term] <- 1
+  est <- drop(L %*% b)
+  se <- sqrt(diag(L %*% vcov(model) %*% t(L)))
+  margin <- qt(.975, df.residual(model)) * se
+  data.frame(Comparison = c("Non-Superhosts", "Superhosts", "Interaction"),
+             Estimate = est, Lower = est - margin, Upper = est + margin)
+}
+as_percent <- function(z) {
+  cols <- c("Estimate", "Lower", "Upper")
+  z[cols] <- lapply(z[cols], function(x) 100 * expm1(x))
+  z
+}
+part1 <- lm(raw_formula, data = d, na.action = na.fail)
+tab(host_contrasts(part1), digits = 2,
+    caption = "Part 1 reproduction on all listings. All three contrasts are in CAD.")
+```
+
+## Diagnose the raw-price fit and choose the response scale · Modules 3–4
+
+Residuals versus fitted values assess conditional linearity and changing variance. A normal Q–Q plot reveals the tail departures that can affect model-based inference. The response is strictly positive, so a Box–Cox profile is available. We profile the full model on development data, compare $\lambda=0$ (log) with $\lambda=1$ (raw), and check the residual patterns directly.
+
+```{r response-scale, fig.height=3.8}
+profile <- MASS::boxcox(baseline, lambda = seq(-1, 1, by = .005),
+                        plotit = FALSE, interp = FALSE)
+cutoff <- max(profile$y) - qchisq(.95, df = 1) / 2
+lambda_hat <- profile$x[which.max(profile$y)]
+supported <- range(profile$x[profile$y >= cutoff])
+plot(profile$x, profile$y - max(profile$y), type = "l", col = ink, lwd = 2,
+     xlab = expression(lambda), ylab = "Relative profile log-likelihood",
+     xlim = c(-.15, .10), ylim = c(-30, 0), main = "Box–Cox profile near its peak")
+abline(h = cutoff - max(profile$y), lty = 2)
+abline(v = c(0, lambda_hat), col = c("grey55", accent), lty = c(3, 2))
+log_full <- update(baseline, log(price) ~ .)
+```
+
+The best grid power is **`r fmt(lambda_hat, 3)`**, with a grid-based 95% profile range of **`r fmt(supported[1], 3)` to `r fmt(supported[2], 3)`**. Zero is `r if (supported[1] <= 0 && supported[2] >= 0) "inside" else "outside"` that range. We use log price as a nearby, interpretable simple power as discussed in Module 4. This choice lets us express a host contrast as a percentage difference in conditional geometric mean price. The raw fit gives `r sum(fitted(baseline) < 0)` negative fitted prices on development listings. Exponentiating a fitted log price gives a positive fitted geometric mean. The diagnostics below show both the improvement and the remaining tail departures.
+
+```{r diagnostic-functions}
+diagnostic_panel <- function(model, title, fitted_label) {
+  z <- rstandard(model)
+  f <- fitted(model)
+  plot(f, z, col = adjustcolor(ink, .13), pch = 16, cex = .43,
+       main = title, xlab = fitted_label, ylab = "Standardized residual")
+  abline(h = 0, lty = 2)
+  lines(lowess(f, z, iter = 0), col = accent, lwd = 2)
+}
+qq_panel <- function(model, title) {
+  z <- rstandard(model)
+  qqnorm(z, main = title, xlab = "Theoretical normal quantile",
+         ylab = "Standardized residual", col = adjustcolor(ink, .34),
+         pch = 16, cex = .48)
+  qqline(z, col = accent, lwd = 2)
+}
+```
+
+```{r first-diagnostics, fig.width=9, fig.height=6}
+par(mfrow = c(2, 2), mar = c(4, 4, 2.4, 1))
+diagnostic_panel(baseline, "Raw price", "Fitted nightly price (CAD)")
+qq_panel(baseline, "Raw price")
+diagnostic_panel(log_full, "Log price, same predictors", "Fitted log price")
+qq_panel(log_full, "Log price, same predictors")
+```
+
+## Diagnose the adjustment for minimum stay and review count · Modules 2–4 and 7
+
+A one-night increase from one to two nights need not have the same price association as an increase from 90 to 91 nights. First try log minimum nights and `log1p(number_of_reviews)` separately. Then examine the concentration at exactly 28 nights and the mean residual at common stay lengths. A jump at four weeks and separate slopes on either side can be represented with the course's indicator and interaction terms. The 28-night cutoff describes the observed listing patterns. It makes no claim about a regulatory threshold.
+
+```{r stay-pattern, fig.width=9, fig.height=4}
+log_stay <- update(log_full, . ~ . - minimum_nights + log(minimum_nights))
+log_reviews <- update(log_full, . ~ . - number_of_reviews + log1p(number_of_reviews))
+both_logs <- update(log_stay, . ~ . - number_of_reviews + log1p(number_of_reviews))
+stay_levels <- sort(table(train$minimum_nights), decreasing = TRUE)
+tab(head(data.frame(Nights = as.integer(names(stay_levels)),
+                    Listings = as.integer(stay_levels)), 10),
+    caption = "Most frequent minimum stays in the development sample.")
+par(mfrow = c(1, 2), mar = c(4, 4, 2.5, 1))
+barplot(head(stay_levels, 8), col = ink, border = NA, las = 1,
+        xlab = "Minimum nights (in frequency order)", ylab = "Listings",
+        main = "Minimum-stay requirements")
+common <- sort(as.numeric(names(stay_levels[stay_levels >= 15])))
+stay_means <- function(fit) {
+  tapply(resid(fit), train$minimum_nights, mean)[as.character(common)]
+}
+plot(common, stay_means(log_full), type = "b", log = "x", pch = 1,
+     col = accent, xlab = "Minimum nights (log axis)", ylab = "Mean log-price residual",
+     ylim = range(stay_means(log_full), stay_means(log_stay)),
+     main = "Residual patterns at common stays")
+lines(common, stay_means(log_stay), type = "b", col = ink, pch = 16)
+abline(h = 0, lty = 2)
+legend("topleft", c("Linear stay term", "Log stay term"), col = c(accent, ink),
+       pch = c(1,16), bty = "n", cex = .8)
+```
+
+```{r stay-interaction}
+# Centre at 28 so the two fitted lines can be compared at the same stay length.
+stay_terms <- function(x) {
+  x$log_stay_28 <- log(x$minimum_nights / 28)
+  x$four_weeks <- factor(ifelse(x$minimum_nights >= 28, "Yes", "No"), c("No", "Yes"))
+  x
+}
+train <- stay_terms(train)
+test <- stay_terms(test)
+d <- stay_terms(d)
+jump <- update(log_stay, . ~ . + four_weeks, data = train)
+two_slopes <- update(log_stay, . ~ . - log(minimum_nights) +
+                       log_stay_28 * four_weeks, data = train)
+review_alternative <- update(two_slopes, . ~ . - number_of_reviews + log1p(number_of_reviews))
+fit_stats <- function(models) {
+  data.frame(Model = names(models),
+             N = vapply(models, nobs, numeric(1)),
+             Adjusted_R2 = vapply(models, function(m) summary(m)$adj.r.squared, numeric(1)),
+             BIC = vapply(models, BIC, numeric(1)))
+}
+forms <- list("Linear stays and reviews" = log_full, "Log reviews only" = log_reviews,
+              "Log stay only" = log_stay, "Both logged" = both_logs,
+              "Log stay + four-week indicator" = jump,
+              "Separate log-stay slopes" = two_slopes,
+              "Separate slopes + log reviews" = review_alternative)
+tab(fit_stats(forms), digits = 4,
+    caption = "Development fits, all on the same log-price response and observations.")
+tab(as.data.frame(anova(jump, two_slopes)), digits = 4,
+    caption = "Partial F-test for different log-stay slopes across the four-week threshold.")
+```
+
+Logging stay length raises adjusted $R^2$ from `r fmt(summary(log_full)$adj.r.squared, 3)` to `r fmt(summary(log_stay)$adj.r.squared, 3)`. Even then, the residuals at common stay lengths show structure. The extra indicator and slope interaction let the two groups have different fitted levels and different slopes. The nested test above compares the common-slope and separate-slope models. We retain separate slopes because the remaining deviations at long stays shrink and the terms have a clear interpretation. We retain review count in its original units. Logging it changes adjusted $R^2$ for the separate-slope model by only `r fmt(summary(review_alternative)$adj.r.squared - summary(two_slopes)$adj.r.squared, 5)`. The residual summaries below check whether the extra transformation resolves a material pattern.
+
+```{r predictor-residuals, fig.width=9, fig.height=6.8}
+residual_bins <- function(x, residual) {
+  cuts <- unique(quantile(x, probs = seq(0, 1, .1), names = FALSE))
+  g <- cut(x, cuts, include.lowest = TRUE)
+  aggregate(cbind(x, residual), list(bin = g), mean)
+}
+numeric_checks <- c("bedrooms", "beds", "guest_capacity", "review_rating",
+                    "number_of_reviews", "minimum_nights")
+predictor_plots <- function(model, data) {
+  par(mfrow = c(2, 3), mar = c(4, 3.4, 1.5, .7))
+  for (nm in numeric_checks) {
+    x <- data[[nm]]
+    z <- rstandard(model)
+    bins <- residual_bins(x, z)
+    plot(x, z, pch = 16, cex = .38, col = adjustcolor(ink, .12),
+         xlab = gsub("_", " ", nm), ylab = "Standardized residual")
+    abline(h = 0, lty = 2)
+    lines(bins$x, bins$residual, type = "b", col = accent, pch = 16, lwd = 2)
+  }
+}
+predictor_plots(two_slopes, train)
+```
+
+```{r inspect-forms}
+tab(data.frame(Nights = common, Listings = as.integer(stay_levels[as.character(common)]),
+               Log_stay_only = as.numeric(stay_means(log_stay)),
+               Separate_slopes = as.numeric(stay_means(two_slopes))),
+    digits = 3, caption = "Mean log-price residual at stay lengths with at least 15 listings.")
+review_bins <- residual_bins(train$number_of_reviews, resid(two_slopes))
+review_bins$Mean_residual_log_reviews <- residual_bins(train$number_of_reviews,
+                                                       resid(review_alternative))$residual
+names(review_bins)[2:3] <- c("Mean_review_count", "Mean_residual_raw_reviews")
+tab(review_bins, digits = 3, caption = "Does logging review count change the residual pattern?")
+```
+
+## Decide whether to remove beds · Modules 6–7 and 9
+
+Bedrooms, beds and guest capacity capture related aspects of size. We use correlations to describe overlap and the Module 7 variance inflation factor, $1/(1-R_j^2)$, to assess each numerical size term after adjusting for all the other design columns. The lecture's VIF threshold of 5 is a flag for inflated sampling variance. The research question concerns the host terms, so we also check how much the focal estimates move when beds is removed.
+
+```{r size-adjustment}
+size_terms <- c("bedrooms", "beds", "guest_capacity")
+knitr::kable(cor(train[size_terms]), digits = 2, caption = "Pairwise size correlations.")
+size_vifs <- function(model) {
+  X <- model.matrix(model)
+  terms <- intersect(size_terms, colnames(X))
+  vapply(terms, function(term) {
+    y <- X[, term]
+    other <- X[, colnames(X) != term, drop = FALSE]
+    e <- lm.fit(other, y)$residuals
+    sum((y - mean(y))^2) / sum(e^2)
+  }, numeric(1))
+}
+no_beds <- update(two_slopes, . ~ . - beds)
+vif_before <- size_vifs(two_slopes)
+vif_after <- size_vifs(no_beds)
+tab(data.frame(Variable = names(vif_before), Full = unname(vif_before),
+               Without_beds = unname(vif_after[names(vif_before)])), digits = 2)
+bed_test <- anova(no_beds, two_slopes)
+tab(as.data.frame(bed_test), digits = 4,
+    caption = "Nested partial F-test of the additional beds term.")
+tab(fit_stats(list("With beds" = two_slopes, "Without beds" = no_beds)), digits = 4)
+bed_shift <- as_percent(host_contrasts(no_beds))$Estimate -
+             as_percent(host_contrasts(two_slopes))$Estimate
+tab(data.frame(Comparison = c("Non-Superhosts", "Superhosts"),
+               Change_in_percentage_points_after_removal = bed_shift[1:2]), digits = 2)
+```
+
+**Manual decision.** Keep beds. Its partial $F$-test gives $p=$ `r fmt(bed_test[2, "Pr(>F)"], 3)`. Removing it moves the subgroup estimates by at most `r fmt(max(abs(bed_shift[1:2])), 2)` percentage points. The simpler fit is plausible for the host comparison, but bed count distinguishes sleeping arrangements at the same bedroom count and capacity. Guest capacity's VIF is `r fmt(vif_before["guest_capacity"], 2)`, so its individual coefficient deserves caution. We keep room type and geography as whole adjustment factors given the literature and Table 1, and retain both main effects for each interaction to preserve hierarchy.
+
+**Why manual selection?** An automated stepwise or all-subsets search optimizes a fit criterion across many models. Losing a host term or an accommodation control can change the scientific comparison even when that criterion improves. A short set of manual comparisons makes the role of each adjustment visible and avoids searching for a specification that gives the desired host result. The reported intervals remain conditional on the model chosen.
+
+```{r freeze-formula}
+chosen_formula <- formula(two_slopes)
+chosen_formula
+```
+
+# Validation and full-sample diagnostics
+
+## Score listings from held-out hosts
+
+Use the fixed development model for every held-out prediction. Compare it with a training-mean benchmark and report RMSE, MAE and mean signed error on the log-price scale. Positive signed error means underprediction. Prediction accuracy measures how the model generalizes to listings from other hosts in this snapshot. It cannot establish causal effects or verify the precision of the host coefficients.
+
+```{r validation}
+score <- function(observed, predicted) {
+  error <- observed - predicted
+  c(RMSE = sqrt(mean(error^2)), MAE = mean(abs(error)), Mean_error = mean(error))
+}
+observed <- log(test$price)
+predicted <- predict(two_slopes, newdata = test)
+stopifnot(all(is.finite(predicted)))
+validation <- rbind("Training mean" = score(observed, mean(log(train$price))),
+                    "Fixed regression" = score(observed, predicted))
+knitr::kable(validation, digits = 3,
+             caption = "Held-out errors in natural-log price units. Each listing has equal weight.")
+```
+
+Held-out RMSE is **`r fmt(validation[2, "RMSE"], 3)`** for the model and **`r fmt(validation[1, "RMSE"], 3)`** for the training mean. These errors describe `r integer_label(nrow(test))` listings from `r integer_label(length(unique(test$host_id)))` held-out hosts. Testing on another collection date would assess whether the relationship persists over time.
+
+## Refit and diagnose the exact model used for inference
+
+```{r final-fit}
+final <- lm(chosen_formula, data = d, na.action = na.fail)
+stopifnot(nobs(final) == nrow(d), final$rank == length(coef(final)))
+tab(data.frame(Variable = names(size_vifs(final)), VIF = unname(size_vifs(final))),
+    digits = 2, caption = "Size-term VIFs after the full-sample refit.")
+```
+
+```{r poster-figure-1, fig.width=9, fig.height=6.4, fig.cap="Figure 1. Standardized residuals and normal Q–Q plots for the raw-price and final log-price models on the same listings. The final model reduces the fan shape and the upper-tail departure. Unusually large residuals remain."}
+par(mfrow = c(2, 2), mar = c(4, 4, 2.4, 1))
+diagnostic_panel(part1, "Part 1: raw nightly price", "Fitted price (CAD)")
+diagnostic_panel(final, "Final: log nightly price", "Fitted log price")
+qq_panel(part1, "Raw-price model")
+qq_panel(final, "Final model")
+```
+
+```{r final-assumptions, fig.width=9, fig.height=6.8}
+predictor_plots(final, d)
+```
+
+```{r scale-location, fig.height=4}
+z <- rstandard(final)
+spread <- sqrt(abs(z))
+plot(fitted(final), spread, pch = 16, cex = .4, col = adjustcolor(ink, .15),
+     main = "Final scale–location plot", xlab = "Fitted log price",
+     ylab = expression(sqrt("|standardized residual|")))
+lines(lowess(fitted(final), spread, iter = 0), col = accent, lwd = 2)
+```
+
+Residual means near zero support the conditional mean specification in well-populated ranges. Inspect isolated extremes separately, especially long stays and listings with many reviews. Uneven spread and a heavy upper tail still affect how much confidence to place in ordinary least-squares standard errors and tests. The host sampling structure bears directly on independence. The host sensitivity below assesses its practical impact.
+
+## Unusual prices, high leverage and influence · Module 8
+
+A large standardized residual identifies an unusual response given the predictors. Leverage measures an unusual combination of predictors. Cook's distance summarizes influence on the fit, DFFITS measures influence on the listing's own fitted value, and DFBETAS measures influence on a particular coefficient. The course's Cook's-distance rule uses the median of an $F$ distribution. Let $k$ count all fitted coefficients, including the intercept and the factor indicators.
+
+```{r influence}
+n <- nobs(final)
+k <- final$rank
+lev <- hatvalues(final)
+cook <- cooks.distance(final)
+dff <- dffits(final)
+student <- rstudent(final)
+dfb <- dfbetas(final)
+focal_terms <- c("multi_listingYes", "multi_listingYes:superhostYes")
+focal_dfb <- apply(abs(dfb[, focal_terms, drop = FALSE]), 1, max)
+flag <- data.frame(
+  "Abs standardized residual over 4" = abs(z) > 4,
+  "Leverage over 2k/n" = lev > 2*k/n,
+  "Cook distance over median F" = cook > qf(.5, k, n-k),
+  "Abs DFFITS over 2 sqrt(k/n)" = abs(dff) > 2*sqrt(k/n),
+  "Abs host or interaction DFBETAS over 2/sqrt(n)" = focal_dfb > 2/sqrt(n),
+  check.names = FALSE)
+tab(data.frame(Screen = names(flag), Listings = unname(colSums(flag))),
+    caption = "Diagnostic flags can overlap. A flag prompts investigation.")
+# Audit the highest-ranked cases without disclosing listing or host identifiers.
+inspect <- unique(c(which.max(cook), which.max(focal_dfb), which.max(abs(student))))
+tab(data.frame(Price_CAD = d$price[inspect], Room_type = d$room_type[inspect],
+               Minimum_nights = d$minimum_nights[inspect],
+               Studentized = student[inspect], Leverage = lev[inspect],
+               Cooks_D = cook[inspect], Max_focal_DFBETAS = focal_dfb[inspect]),
+    digits = 3, caption = "Internal audit of consequential cases. Ranked screens only.")
+influence_refit <- lm(chosen_formula, data = d[-inspect, ], na.action = na.fail)
+```
+
+Compare the refit without these `r length(inspect)` cases with the main model in the next section. Retain all valid listings for the primary analysis. A high nightly price can reflect a real property, and selective deletion could remove exactly the part of the market that the study seeks to describe.
+
+
+# Host comparisons and sensitivity analyses
+
+## Estimate the two subgroup contrasts and test the interaction · Modules 5–6
+
+On the log scale a contrast $d$ is a difference in fitted mean log price. The ratio of conditional geometric means is $e^d$. Apply $100(e^d-1)$ to the estimate and both endpoints of its interval to express the adjusted difference as a percentage. For the interaction, exponentiation gives a **ratio of the two host price ratios**. Its percentage interpretation differs from a subtraction of the two subgroup percentages.
+
+```{r final-inference}
+effects <- as_percent(host_contrasts(final))
+tab(effects, digits = 2,
+    caption = "Adjusted host contrasts in percent with conventional model-based 95% intervals. The interaction is a ratio of ratios.")
+additive_host <- update(final, . ~ . - multi_listing:superhost)
+host_test <- anova(additive_host, final)
+tab(as.data.frame(host_test), digits = 4,
+    caption = "Partial F-test of the host-by-Superhost interaction with both main effects retained.")
+```
+
+```{r poster-figure-2, fig.height=3.3, fig.width=8, fig.cap="Figure 2. Adjusted percentage difference in geometric mean advertised nightly price for listings from multi-listing versus single-listing hosts. Dots show estimates and lines show ordinary model-based 95% confidence intervals. Zero represents equal prices."}
+subgroups <- effects[1:2, ]
+y <- c(2, 1)
+par(mar = c(4.5, 8, 1.3, 1))
+x_range <- extendrange(c(subgroups$Lower, subgroups$Upper, 0), f = .12)
+plot(subgroups$Estimate, y, type = "n", xlim = x_range, ylim = c(.6, 2.4),
+     yaxt = "n", ylab = "", xlab = "Adjusted nightly price difference (%)", bty = "n")
+axis(2, at = y, labels = subgroups$Comparison, las = 1, tick = FALSE)
+abline(v = 0, lty = 2, col = "grey50")
+segments(subgroups$Lower, y, subgroups$Upper, y, lwd = 3, col = ink)
+points(subgroups$Estimate, y, pch = 19, col = ink, cex = 1.3)
+text(subgroups$Estimate, y + .19,
+     sprintf("%.1f%% [%.1f, %.1f]", subgroups$Estimate, subgroups$Lower, subgroups$Upper),
+     cex = .88)
+```
+
+## Test the sensitivity of the answer
+
+**Host representation.** Give each host one randomly chosen listing. This reduces the influence of large portfolios and removes within-host repeats. It also changes the target from an equally weighted listing to an equally weighted host represented by one listing. Consequently the comparison can reveal sensitivity to representation, but it cannot correct the full-data confidence intervals. The fixed seed makes the draw reproducible.
+
+**Geography.** Replace the five broad regions with the original neighbourhood factor. Finer control tests whether differences in location within a region account for the host comparisons. We retain the regional fit as the primary model for continuity with Part 1 and report the finer adjustment beside it.
+
+```{r host-and-geography}
+set.seed(303)
+random_order <- order(runif(nrow(d)))
+shuffled <- d[random_order, ]
+one_host <- shuffled[!duplicated(shuffled$host_id), ]
+stopifnot(nrow(one_host) == length(host_n))
+host_fit <- lm(chosen_formula, data = one_host, na.action = na.fail)
+local_fit <- update(final, . ~ . - region + neighbourhood, data = d)
+fits <- list("Primary listing-level model" = final,
+             "One random listing per host" = host_fit,
+             "Detailed neighbourhoods" = local_fit,
+             "Highest-ranked diagnostic cases omitted" = influence_refit)
+sensitivity <- do.call(rbind, lapply(names(fits), function(label) {
+  fit <- fits[[label]]
+  data.frame(Model = label, N = nobs(fit), as_percent(host_contrasts(fit)))
+}))
+tab(sensitivity, digits = 2,
+    caption = "Stability of percentage contrasts and ordinary model-based 95% intervals.")
+host_effects <- as_percent(host_contrasts(host_fit))
+```
+
+**Portfolio size.** Replace the binary exposure and its interaction with `log2(host_listings) * superhost`. Each additional unit represents a doubling of the recorded portfolio size (e.g., one to two or two to four listings). This fits a smooth association across the observed range and addresses a different estimand. It checks whether conclusions about operating scale depend on cutting the count at two.
+
+```{r count-sensitivity}
+count_fit <- update(final, . ~ . - multi_listing - multi_listing:superhost +
+                      log2(host_listings) * superhost, data = d)
+tab(as_percent(host_contrasts(count_fit, exposure = "log2(host_listings)")), digits = 2,
+    caption = "Percentage change in geometric mean advertised price per doubling of recorded host listing count. The interaction compares the doubling ratios.")
+```
+
+# What to carry into the poster
+
+**Data collection.** Use the dated source, observation unit, recorded-count definition, and final listings and host counts in one short paragraph. Add the sample-construction counts if the raw-file audit ran. **Table 1** supplies the concrete motivation for adjustment.
+
+**Methods.** We fitted multiple linear regression with a host-by-Superhost interaction, checked residuals, and used a Box–Cox profile to inform the price transformation. A concentration of minimum stays at four weeks motivated separate log-stay slopes. We compared a model without beds using a partial $F$-test, VIFs and the change in the host estimates. The final model retained beds, bedrooms, capacity, room type, region, rating, review count, the two host indicators and their interaction, and the four-week indicator and its interaction with log minimum stay. We assessed influence, validated predictions on held-out hosts, and compared the host contrasts across alternative specifications.
+
+**Main result.** With comparable measured listing characteristics, multi-listing hosts advertised geometric mean nightly prices **`r fmt(abs(effects$Estimate[1]))`% `r if (effects$Estimate[1] < 0) "lower" else "higher"` among non-Superhosts** and **`r fmt(abs(effects$Estimate[2]))`% `r if (effects$Estimate[2] < 0) "lower" else "higher"` among Superhosts**. Use **Figure 2** as the largest visual. Give Figure 1 one sentence explaining why the response and stay specification changed. Keep the detailed model comparisons, coefficient output and influence screens in this notebook.
+
+**How strongly does reputation modify the gap?** With all listings, the estimated ratio of the two host price ratios differs from one by `r fmt(effects$Estimate[3])`% (ordinary 95% interval `r fmt(effects$Lower[3])`% to `r fmt(effects$Upper[3])`%). With one random listing per host, the corresponding estimate is `r fmt(host_effects$Estimate[3])`% (interval `r fmt(host_effects$Lower[3])`% to `r fmt(host_effects$Upper[3])`%). The negative subgroup estimates persist in that sensitivity analysis, while the evidence that the two gaps differ weakens. Give this qualification space beside Figure 2. Arvanitidis et al. found that reputation could matter differently across host types in Athens. The Toronto results show why the strength of that conclusion depends on how hosts are represented.
+
+**Limits and improvement.** The September snapshot supports an observational comparison of advertised rates. Property quality within room type and location within a region can still confound that comparison. Complete-case selection can also change which listings are represented. Host dependence may make conventional intervals too narrow, and high-end prices remain difficult to fit. A second dated snapshot would test temporal stability. An analysis designed around repeated host accounts could improve uncertainty estimates for the listing-level question.
+
+## Technical appendix
+
+```{r coefficients}
+cf <- coef(summary(final))
+ci <- confint(final)
+tab(data.frame(Term = rownames(cf), Estimate = cf[, 1], SE = cf[, 2],
+               Lower = ci[, 1], Upper = ci[, 2], p = format.pval(cf[, 4], digits = 3)),
+    digits = 4, caption = "Final model on the natural-log price scale. Default 95% coefficient intervals.")
+```
+
+**Course methods.** Modules 2–3 cover indicators, interactions and residual diagnostics. Module 4 covers variance-stabilizing transformations, Box–Cox and their interpretation. Modules 5–6 cover confidence intervals and nested partial $F$-tests. Module 7 covers adjusted $R^2$ and VIF. Module 8 covers leverage, standardized residuals, Cook's distance, DFFITS and DFBETAS. Module 9 covers BIC, model selection and cautions about automated procedures. Module 10 was not among the supplied slides.
+
+**Data and literature**
+
+- Inside Airbnb. Toronto, Ontario, Canada, detailed listings, September 16, 2026. [Get the data](https://insideairbnb.com/get-the-data/). [Collection background](https://insideairbnb.com/about/).
+- Gibbs, C., Guttentag, D., Gretzel, U., Morton, J., & Goodwill, A. (2018). Pricing in the sharing economy: A hedonic pricing model applied to Airbnb listings. *Journal of Travel & Tourism Marketing*, 35(1), 46–56. [DOI](https://doi.org/10.1080/10548408.2017.1308292).
+- Arvanitidis, P., Economou, A., Grigoriou, G., & Kollias, C. (2022). Trust in peers or in the institution? A decomposition analysis of Airbnb listings’ pricing. *Current Issues in Tourism*, 25(21), 3500–3517. [DOI](https://doi.org/10.1080/13683500.2020.1806794).
+
+```{r versions}
+sessionInfo()
+```
