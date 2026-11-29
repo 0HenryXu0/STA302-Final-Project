@@ -66,22 +66,27 @@ data.frame(
 
 ## 2. Choose transformations
 
-We use the same 13,548 complete listings as Step 1 throughout. First, we change only the response and examine the residuals. Then, with the response scale fixed, we compare forms of two numerical predictors. These are in-sample model-building comparisons.
+We use the same 13,548 complete listings as Step 1 throughout. First, we change only the response and examine the residuals. Then, with the response scale fixed, we compare numerical predictors.
 
 ### 2.1 Which response scale gives a more suitable error distribution?
 
 The preliminary model gives `r sum(fitted(preliminary_model) < 0)` negative fitted nightly prices. We use the Module 4 Box–Cox profile for strictly positive prices to identify a candidate power. We also compare common powers graphically. In each model, a randomly scattered residual band of roughly constant width supports the mean and variance assumptions. A straight normal Q–Q plot supports approximate error normality.
 
+
 ```{r box-cox-profile, fig.width=7, fig.height=4}
-# Supply the response and QR decomposition directly to the course's Box–Cox procedure.
+# Apply box-cox
 profile_model <- update(preliminary_model, y = TRUE, qr = TRUE)
 bc <- MASS::boxcox(profile_model, lambda = seq(-1, 1, by = .002),
                    plotit = FALSE, interp = FALSE)
+
+# Visualize box-cox
 relative_ll <- bc$y - max(bc$y)
 cutoff <- -qchisq(.95, df = 1) / 2
 best_lambda <- bc$x[which.max(relative_ll)]
+
 supported <- range(bc$x[relative_ll >= cutoff])
-data.frame(Best_grid_power = best_lambda, Lower_95 = supported[1], Upper_95 = supported[2])
+data.frame(Best_power = best_lambda, Lower_95 = supported[1], Upper_95 = supported[2])
+# best_lambda = -0.052
 
 plot(bc$x, relative_ll, type = "l", xlim = c(-.14, .05), ylim = c(-35, 0),
      xlab = expression(lambda), ylab = "Relative profile log-likelihood",
@@ -92,9 +97,10 @@ legend("bottomleft", c("Profile maximum", "Log transformation", "95% cutoff"),
        col = c("firebrick", "grey40", "black"), lty = c(1, 3, 2), bty = "n")
 ```
 
-The profile peaks near −0.052, which motivates trying the rounded power −0.05. The log transformation ($\lambda=0$) lies outside the approximate profile interval. We include it because the log model gives a directly interpretable host price ratio. The square root and inverse square root show what weaker and stronger compression of expensive listings does to the errors.
+The box-cox peaks near −0.052, we will try the log transformation ($\lambda=0$) for simplicity and interpretable price ratio. The square root and inverse square root show what weaker and stronger compression of expensive listings does to the error.
 
 ```{r response-transformations}
+# Comparison between models
 sqrt_model <- update(preliminary_model, sqrt(price) ~ .)
 log_price_model <- update(preliminary_model, log(price) ~ .)
 # Increasing Box–Cox form (price^lambda - 1) / lambda, evaluated stably.
@@ -158,11 +164,92 @@ knitr::kable(t(vapply(response_models, residual_summary, numeric(4))), digits = 
              caption = "Standardized residuals. Normal reference quantiles are approximately -3.09 and +3.09. The SD ratio compares the widest and narrowest fitted-value deciles.")
 ```
 
-**Response decision.** Carry forward log price. Its residual SD ratio falls from 6.13 on the original scale to 1.78. The −0.05 power gives a slightly straighter upper tail but a larger SD ratio of 1.90. The inverse square root reduces skewness further, while the SD ratio increases to 3.45. Log price balances error spread with interpretation: a host-group contrast $d$ in mean log price corresponds to a $100(e^d-1)$% difference in geometric mean advertised price. The remaining upward bend at the right of the Q–Q plot indicates a heavy upper tail.
+**Response decision.** Log price. Its residual SD ratio falls from 6.13 on the original scale to 1.78. The −0.05 power gives a slightly straighter upper tail but a larger SD ratio of 1.90. The inverse square root reduces skewness further, while the SD ratio increases to 3.45. Log price balances error spread with interpretation: a host-group contrast $d$ in mean log price corresponds to a $100(e^d-1)$% difference in geometric mean advertised price. The remaining upward bend at the right of the Q–Q plot indicates a heavy upper tail.
 
 ### 2.2 Does transforming a predictor improve the conditional mean?
 
-Minimum stays cluster at one and 28 nights, and review counts have a long right tail. A log predictor allows a change from one to two units to have a different fitted price association than a change from 100 to 101 units. We try each transformation separately and then together. We compare adjusted $R^2$ and BIC here because every candidate uses the same log-price response and the same listings.
+We first examine the distributions of minimum stay and review count. We then use residuals from `log_price_model`, where both predictors still enter linearly, to check whether the model systematically overpredicts or underpredicts log price at particular predictor values.
+
+```{r predictor-distributions-before, fig.width=9, fig.height=3.7}
+stay <- airbnb_clean$minimum_nights
+reviews <- airbnb_clean$number_of_reviews
+
+# Keep 1 and 28 nights as individual categories so their frequencies are visible.
+stay_band <- cut(
+  stay,
+  breaks = c(0, 1, 2, 7, 27, 28, 89, Inf),
+  labels = c("1", "2", "3–7", "8–27", "28", "29–89", "90+")
+)
+
+par(mfrow = c(1, 2), mar = c(4.2, 4.3, 2.5, 0.7))
+
+barplot(
+  100 * prop.table(table(stay_band)),
+  col = "#18536D", border = NA,
+  main = "Minimum stays concentrate at 1 and 28 nights",
+  xlab = "Minimum stay (nights)", ylab = "Share of listings (%)",
+  cex.main = 0.9
+)
+
+hist(
+  reviews,
+  breaks = seq(0, ceiling(max(reviews) / 25) * 25, by = 25),
+  col = "#18536D", border = NA,
+  main = "Review counts have a long right tail",
+  xlab = "Number of reviews (bins of 25)", ylab = "Listings",
+  cex.main = 0.9
+)
+abline(v = median(reviews), col = "#A44724", lwd = 2)
+legend("topright", legend = paste("Median =", median(reviews)),
+       col = "#A44724", lty = 1, lwd = 2, bty = "n")
+```
+
+Of 13,548 listings, **4,490 (33.1%)** require exactly one night and **4,818 (35.6%)** require exactly 28 nights. Together, these two values account for **68.7%** of listings. Review count has a median of **17** and a mean of **45**. Although 95% of listings have at most **174 reviews**, the maximum is **1,424**, explaining the long right tail.
+
+A skewed predictor can still have a linear relationship with mean log price. To assess the linearity assumption, we examine the mean residual across stay lengths and review-count groups. A positive mean residual indicates underprediction, and a negative mean residual indicates overprediction.
+
+```{r predictor-residuals-before, fig.width=9, fig.height=3.7}
+e <- residuals(log_price_model)  # Observed log price minus fitted log price
+
+# Use exact values for the two most common stays and groups for rarer stays.
+stay_resid <- tapply(e, stay_band, mean)
+
+# Group similar review counts and plot each group at its mean review count.
+review_bin <- cut(
+  reviews,
+  breaks = unique(quantile(reviews, seq(0, 1, 0.1))),
+  include.lowest = TRUE
+)
+review_resid <- tapply(e, review_bin, mean)
+review_x <- tapply(reviews, review_bin, mean)
+
+# A common vertical scale makes the size of the two patterns comparable.
+yl <- extendrange(c(0, stay_resid, review_resid), f = 0.08)
+par(mfrow = c(1, 2), mar = c(4.2, 4.3, 2.5, 0.7))
+
+plot(
+  seq_along(stay_resid), as.numeric(stay_resid),
+  xaxt = "n", pch = 19, col = "#18536D", ylim = yl,
+  main = "Residuals by minimum stay",
+  xlab = "Minimum stay (nights)", ylab = "Mean log-price residual"
+)
+axis(1, at = seq_along(stay_resid), labels = names(stay_resid))
+abline(h = 0, lty = 2)
+
+plot(
+  as.numeric(review_x), as.numeric(review_resid),
+  pch = 19, col = "#18536D", ylim = yl,
+  main = "Residuals by review count",
+  xlab = "Mean reviews in each group", ylab = "Mean log-price residual"
+)
+abline(h = 0, lty = 2)
+```
+
+**Minimum stay.** With minimum stay entered linearly, the model underpredicts log price for one-night listings (mean residual **+0.165**), overpredicts for 28-night listings (**−0.239**), and underpredicts again for the 138 listings requiring at least 90 nights (**+1.358**). This change in direction suggests that a single slope per additional night inadequately describes the relationship. We therefore try `log(minimum_nights)`, which allows an additional night to have a larger fitted association at shorter stays. We check the residuals again after fitting it.
+
+**Review count.** Across the ten review-count groups, mean residuals range from **−0.034 to +0.036** log-price units and show little consistent curvature. The histogram establishes right skew, while the residual plot provides little evidence of a problem with the linear review term. We therefore try `log1p(number_of_reviews)` as a secondary comparison.
+
+We fit the two predictor transformations separately and together. All four candidate models use the same log-price response and the same 13,548 listings, so their adjusted $R^2$ and BIC can be compared directly.
 
 ```{r predictor-transformations}
 stopifnot(all(airbnb_clean$minimum_nights > 0), all(airbnb_clean$number_of_reviews >= 0))
@@ -217,7 +304,7 @@ pattern_plot(1 + review_x, review_means(log_stay_model), review_means(both_logs_
              "1 + mean reviews per group (log axis)", c("Linear reviews", "Log(1 + reviews)"))
 ```
 
-**Predictor decision.** Use log minimum stay and keep review count in its original units. Logging stay raises adjusted $R^2$ from 0.65035 to 0.74582 and substantially reduces the residual spread across fitted-price groups. Logging reviews as well gives the lowest BIC, improving it by 5.11, but adjusted $R^2$ increases by only 0.00010 and residual spread is nearly identical. We retain review count in reviews per listing for a simpler coefficient interpretation. The remaining pattern around common stay lengths is visible in the left panel.
+**Predictor decision.** Use log minimum stay and keep review count in its original units. 
 
 ### Model carried forward
 
@@ -231,3 +318,428 @@ draw_diagnostics(transformed_model, "Log price and log minimum stay", "Fitted lo
 
 Compared with the preliminary model, this specification gives a more even residual band. The SD ratio is 1.31, and the upper 99.9th percentile of standardized residuals is about 6.11, versus 3.09 under a standard normal reference. The transformed fit improves the variance pattern while leaving unusually large positive residuals for subsequent investigation.
 
+### 2.3 Do the remaining numerical predictors have linear relationships with log price?
+
+```{r remaining-predictor-residuals, fig.width=9, fig.height=6.5}
+# Use the model selected in Section 2.2.
+checked_predictors <- c("bedrooms", "beds", "guest_capacity", "review_rating")
+e <- residuals(log_stay_model)
+
+# Group nearby ratings. For the count predictors, use each observed value.
+rating_groups <- cut(
+  airbnb_clean$review_rating,
+  breaks = c(-Inf, 4, 4.5, 4.75, 4.9, 4.99, Inf)
+)
+
+residual_groups <- lapply(checked_predictors, function(nm) {
+  x <- airbnb_clean[[nm]]
+  group <- if (nm == "review_rating") rating_groups else factor(x)
+
+  data.frame(
+    Value = as.numeric(tapply(x, group, mean)),
+    Mean_residual = as.numeric(tapply(e, group, mean)),
+    Listings = as.integer(table(group))
+  )
+})
+names(residual_groups) <- checked_predictors
+
+# Use the same residual scale across all four panels.
+yl <- extendrange(c(0, unlist(lapply(residual_groups, function(g) g$Mean_residual))))
+old_par <- par(mfrow = c(2, 2), mar = c(4, 4, 2, 0.7))
+
+for (nm in checked_predictors) {
+  g <- residual_groups[[nm]]
+  plot(
+    g$Value, g$Mean_residual,
+    ylim = yl,
+    pch = ifelse(g$Listings < 50, 1, 19),
+    col = "#18536D",
+    xlab = gsub("_", " ", nm),
+    ylab = "Mean log-price residual"
+  )
+  abline(h = 0, lty = 2)
+}
+
+par(old_par)
+# Open circles identify groups with fewer than 50 listings.
+```
+
+```{r remaining-predictor-curvature}
+# Add centered squared terms while retaining all four linear terms.
+form_data <- airbnb_clean
+square_terms <- paste0(checked_predictors, "_sq")
+
+for (i in seq_along(checked_predictors)) {
+  x <- form_data[[checked_predictors[i]]]
+  form_data[[square_terms[i]]] <- (x - mean(x))^2
+}
+
+curve_model <- update(
+  log_stay_model,
+  . ~ . + bedrooms_sq + beds_sq + guest_capacity_sq + review_rating_sq,
+  data = form_data
+)
+
+# Test each squared term while keeping the other three in the model.
+curve_tests <- do.call(rbind, lapply(seq_along(square_terms), function(i) {
+  reduced_formula <- update(formula(curve_model), paste(". ~ . -", square_terms[i]))
+  reduced_model <- lm(reduced_formula, data = form_data, na.action = na.fail)
+  test <- anova(reduced_model, curve_model)
+
+  data.frame(
+    Predictor = checked_predictors[i],
+    Partial_F = test$F[2],
+    p_value = format.pval(test[2, "Pr(>F)"], digits = 3, eps = 1e-12),
+    BIC_with_minus_without_square = BIC(curve_model) - BIC(reduced_model)
+  )
+}))
+
+knitr::kable(
+  curve_tests, digits = 2,
+  caption = "A negative BIC difference favors retaining the squared term."
+)
+```
+```{r reduce-transformed-model}
+# Section 2.3 fitted curve_model with four centered squared terms.
+full <- curve_model
+
+# Can we remove bed-count curvature?
+reduced1 <- update(full, . ~ . - beds_sq)
+anova(reduced1, full)
+BIC(reduced1) - BIC(full)
+
+# From reduced1, can we also remove bedroom curvature?
+reduced2 <- update(reduced1, . ~ . - bedrooms_sq)
+anova(reduced2, reduced1)
+BIC(reduced2) - BIC(reduced1)
+
+# From reduced1, can we remove the linear bed-count term?
+reduced3 <- update(reduced1, . ~ . - beds)
+anova(reduced3, reduced1)
+BIC(reduced3) - BIC(reduced1)
+
+# Carry reduced1 forward for residual and influence diagnostics.
+selected_model <- reduced1
+formula(selected_model)
+summary(selected_model)
+```
+
+```{r}
+anova(log_stay_model, selected_model)
+
+models <- list(
+  "Section 2.2 model" = log_stay_model,
+  "Section 2.3 model" = selected_model
+)
+
+comparison_2_3 <- data.frame(
+  Model = names(models),
+  Listings = vapply(models, nobs, numeric(1)),
+  Adjusted_R2 = vapply(models, function(m) summary(m)$adj.r.squared, numeric(1)),
+  BIC = vapply(models, BIC, numeric(1)),
+  row.names = NULL
+)
+
+comparison_2_3$BIC_change <- comparison_2_3$BIC - BIC(log_stay_model)
+knitr::kable(comparison_2_3, digits = c(0, 0, 5, 2, 2))
+
+```
+
+## Plots and Verifing Model
+
+```{r}
+old_par <- par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+
+plot(selected_model, which = 1)  # Residuals vs fitted
+plot(selected_model, which = 2)  # Normal Q-Q
+plot(selected_model, which = 3)  # Scale-location
+plot(selected_model, which = 5)  # Residuals vs leverage, with Cook's distance
+
+par(old_par)
+```
+
+```{r}
+
+mf <- model.frame(selected_model)  # Exact listings used in the fit
+r <- rstandard(selected_model)
+
+old_par <- par(mfrow = c(3, 3), mar = c(4, 4, 2, 1))
+
+numeric_vars <- c(
+  "bedrooms", "beds", "guest_capacity",
+  "review_rating", "number_of_reviews", "log(minimum_nights)"
+)
+numeric_labels <- c(
+  "Bedrooms", "Beds", "Guest capacity",
+  "Review rating", "Number of reviews", "Log minimum nights"
+)
+
+for (i in seq_along(numeric_vars)) {
+  x <- mf[[numeric_vars[i]]]
+  plot(x, r, pch = 16, cex = 0.45, col = adjustcolor("grey30", 0.15),
+       xlab = numeric_labels[i], ylab = "Standardized residual")
+  abline(h = 0, lty = 2)
+  lines(lowess(x, r), col = "firebrick", lwd = 2)
+}
+
+host_group <- interaction(mf$multi_listing, mf$superhost, sep = " / ",
+                          drop = TRUE)
+groups <- list(
+  "Region" = mf$region,
+  "Room type" = mf$room_type,
+  "Multi-listing / Superhost" = host_group
+)
+
+for (label in names(groups)) {
+  boxplot(r ~ groups[[label]], xlab = label, ylab = "Standardized residual",
+          col = "grey90", cex.axis = 0.7, pch = 16, cex = 0.4)
+  abline(h = 0, lty = 2)
+}
+
+par(old_par)
+
+```
+
+Overall the residuals are all around  0, where some have larger perhaps due to sample size issue. The VIF is verified below, and only guest capacity is above 5.
+
+```{r VIF}
+# install.packages("car")
+# car::vif(selected_model)
+# c(rank = selected_model$rank, columns = ncol(model.matrix(selected_model)))
+
+# Ignore vif function, somewhat buggy
+X <- model.matrix(selected_model)[, -1, drop = FALSE]  # Exclude the intercept
+
+r2 <- sapply(colnames(X), function(term) {
+  others <- X[, colnames(X) != term, drop = FALSE]
+  summary(lm(X[, term] ~ others))$r.squared
+})
+
+round(data.frame(R2 = r2, VIF = 1 / (1 - r2)), 4)
+```
+
+```{r}
+capacity_linear <- update(selected_model, . ~ . - guest_capacity_sq)
+capacity_none   <- update(capacity_linear, . ~ . - guest_capacity)
+
+anova(capacity_linear, selected_model)  # Does the square improve fit?
+anova(capacity_none, selected_model)    # Do the two terms jointly improve fit?
+BIC(selected_model, capacity_linear, capacity_none)
+```
+
+## 3. Final model and problematic observations
+
+### 3.1 Define the final model
+
+We model log nightly price using listing characteristics and host status. The
+squared terms allow the associations with bedrooms, guest capacity, and review
+rating to curve. The interaction allows the adjusted price difference between
+multi-listing and single-listing hosts to vary by Superhost status.
+
+```{r final-model}
+# form_data contains the centered squared terms created in Section 2.3.
+final_model <- lm(
+  log(price) ~ bedrooms + beds + review_rating + guest_capacity +
+    number_of_reviews + region + room_type + log(minimum_nights) +
+    bedrooms_sq + guest_capacity_sq + review_rating_sq +
+    multi_listing * superhost,
+  data = form_data,
+  na.action = na.fail
+)
+
+formula(final_model)
+summary(final_model)
+```
+
+### 3.2 Count problematic observations
+
+A listing can trigger several diagnostics. We count each rule separately,
+then count each flagged listing once. All listings remain in the fitted model.
+
+```{r prelim-model-diagnostics}
+n_before <- nobs(preliminary_model)
+k_before <- preliminary_model$rank  # Includes the intercept
+
+h_before    <- hatvalues(preliminary_model)
+r_before    <- rstandard(preliminary_model)
+cook_before <- cooks.distance(preliminary_model)
+dff_before  <- dffits(preliminary_model)
+dfb_before  <- dfbetas(preliminary_model)
+
+hcut_before    <- 2 * k_before / n_before
+cookcut_before <- qf(0.5, k_before, n_before - k_before)
+fitcut_before  <- 2 * sqrt(k_before / n_before)
+betacut_before <- 2 / sqrt(n_before)
+
+beta_flag_before <- abs(dfb_before) > betacut_before
+
+flags_before <- data.frame(
+  High_leverage = h_before > hcut_before,
+  Outlier       = abs(r_before) > 4,
+  Cooks_D       = cook_before > cookcut_before,
+  DFFITS        = abs(dff_before) > fitcut_before,
+  DFBETAS       = rowSums(beta_flag_before) > 0
+)
+
+n_flags_before <- rowSums(flags_before)
+
+# Cutoff and number of listings flagged by each rule
+knitr::kable(data.frame(
+  Diagnostic = names(flags_before),
+  Cutoff = c(hcut_before, 4, cookcut_before, fitcut_before, betacut_before),
+  Listings_flagged = unname(colSums(flags_before))
+), digits = 5)
+
+table(Number_of_rules_triggered = n_flags_before)
+sum(n_flags_before > 0)
+round(100 * mean(n_flags_before > 0), 2)
+sort(colSums(beta_flag_before), decreasing = TRUE)
+
+# Original listing data and the rules each listing triggered
+stopifnot(identical(rownames(model.frame(preliminary_model)), rownames(airbnb_clean)))
+flagged_before <- cbind(airbnb_clean, flags_before, n_flags_before)
+flagged_before <- subset(flagged_before, n_flags_before > 0)
+flagged_before <- flagged_before[order(-flagged_before$n_flags_before), ]
+head(flagged_before)
+```
+
+```{r final-model-diagnostics}
+n <- nobs(final_model)
+k <- final_model$rank                 # Includes the intercept
+
+h <- hatvalues(final_model)
+r <- rstandard(final_model)
+cook <- cooks.distance(final_model)
+dff <- dffits(final_model)
+dfb <- dfbetas(final_model)
+
+# leverage cutoff
+hcut <- 2 * (k)/n
+# cook's distance cutoff
+cookcut <- qf(0.5, k, n-k)
+# dffits cutoff
+fitcut <- 2 * sqrt((k)/n)
+# dfbeta cutoff
+betacut <- 2/sqrt(n)
+
+knitr::kable(data.frame(
+  Diagnostic = c("Leverage", "|Standardized residual|", "Cook's distance",
+                 "|DFFITS|", "|DFBETAS|"),
+  Cutoff = c(hcut, 4, cookcut, fitcut, betacut)
+), digits = 5)
+
+# Check DFBETAS separately for every coefficient, including the intercept.
+beta_flag <- abs(dfb) > 2 / sqrt(n)
+
+flags <- data.frame(
+  High_leverage = h > 2 * k / n,
+  Outlier       = abs(r) > 4,
+  Cooks_D       = cook > qf(0.5, k, n - k),
+  DFFITS        = abs(dff) > 2 * sqrt(k / n),
+  DFBETAS       = rowSums(beta_flag) > 0
+)
+
+n_flags <- rowSums(flags)
+
+colSums(flags)                            # Number flagged by each rule
+table(Number_of_rules_triggered = n_flags)
+sum(n_flags > 0)                          # Number of distinct flagged listings
+round(100 * mean(n_flags > 0), 2)         # Percentage of all listings flagged
+sort(colSums(beta_flag), decreasing = TRUE)  # DFBETAS count per coefficient
+```
+Since we have a large dataset, DFFITS and DFBETAS are easily over the cutoff.
+
+```{r before-after}
+knitr::kable(data.frame(
+  Diagnostic = c(names(flags_before), "Any rule (distinct listings)"),
+  Before = c(unname(colSums(flags_before)), sum(n_flags_before > 0)),
+  After  = c(unname(colSums(flags)), sum(n_flags > 0))
+))
+```
+
+### 3.3 Identify every flagged listing
+
+The problematic observations are captured here. The `affected_terms` column names
+each coefficient whose DFBETAS crossed the cutoff.
+
+**The full table is long and commented out.**
+
+```{r identify-flagged-listings}
+# Verify that the listing IDs line up with the observations in the model.
+stopifnot(identical(rownames(model.frame(final_model)), rownames(form_data)))
+
+flagged_listings <- data.frame(
+  form_data[c("listing_id", "host_id", "price")],
+  n_flags,
+  flags,
+  leverage = h,
+  standardized_residual = r,
+  cooks_distance = cook,
+  dffits_value = dff,
+  max_abs_dfbetas = apply(abs(dfb), 1, max),
+  affected_terms = apply(beta_flag, 1, function(hit) {
+    paste(colnames(dfb)[hit], collapse = ", ")
+  })
+)
+
+flagged_listings <- subset(flagged_listings, n_flags > 0)
+flagged_listings <- flagged_listings[
+  order(-flagged_listings$n_flags, -flagged_listings$cooks_distance), ]
+```
+
+```{r show-flagged-listings}
+# knitr::kable(flagged_listings, digits = 5, row.names = FALSE)
+
+# The 6 obs. that all 4 rules are over cutoff
+flagged_listings[flagged_listings$n_flags == 4, ]
+
+# Their original data
+airbnb_clean[airbnb_clean$listing_id %in% flagged_listings$listing_id[flagged_listings$n_flags == 4], ]
+```
+No evidence shows that any data is invalid, so no removal will be performed.
+
+## 4. Leave-one-out cross-validation
+
+We validate the final model by LOOCV, fitting the same model to the remaining listings and average the squared prediction errors to obtain the LOOCV MSE.
+
+### Method in 4.1 Worksheet 10
+
+This loops the model 13,548 times. I commented it out, it is only here to cross-verify the value.
+
+```{r worksheet-loocv, eval=FALSE}
+# se <- numeric(nrow(form_data))
+# 
+# for (i in seq_len(nrow(form_data))) {
+#   LOOtrain <- form_data[-i, , drop = FALSE]
+#   LOOtest  <- form_data[i, , drop = FALSE]
+# 
+#   model <- lm(formula(final_model), data = LOOtrain, na.action = na.fail)
+#   pred <- predict(model, newdata = LOOtest)
+#   se[i] <- (log(LOOtest$price) - pred)^2
+# }
+# 
+# mean(se)
+```
+
+### 4.2 LOOCV error
+
+LOOCV by \(e_i/(1-h_{ii})\), where \(e_i\) is the residual and \(h_{ii}\) is the leverage in the final model.
+
+```{r final-model-loocv}
+e <- residuals(final_model)
+h <- hatvalues(final_model)
+
+mse_train <- mean(e^2)
+mse_loo   <- mean((e / (1 - h))^2)
+
+knitr::kable(data.frame(
+  Method = c("Training", "Leave-one-listing-out"),
+  `MSE (ln-Dollar^2)` = c(mse_train, mse_loo),
+  `RMSE (ln-Dollar)` = sqrt(c(mse_train, mse_loo))
+), digits = 5)
+```
+
+Leaving out one listing at a time increased MSE by
+`r round(100 * (mse_loo / mse_train - 1), 2)`% relative to training MSE.
+The selected model therefore had similar average training and held-out errors
+on the log-price scale. 
